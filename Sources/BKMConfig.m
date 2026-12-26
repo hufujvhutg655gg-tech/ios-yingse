@@ -1,198 +1,159 @@
 #import "BKMConfig.h"
-#import <UIKit/UIKit.h>
 
-NSInteger const kBKMMouseLeft  = 90001;
-NSInteger const kBKMMouseRight = 90002;
-
-static NSString * const kBKMConfigFile = @"BallKeyMapper.plist";
-
-@implementation BKMMacroStep
-
-- (void)encodeWithCoder:(NSCoder *)c {
-    [c encodeObject:self.kind forKey:@"kind"];
-    [c encodeDouble:self.x forKey:@"x"];
-    [c encodeDouble:self.y forKey:@"y"];
-    [c encodeInteger:self.ms forKey:@"ms"];
+static NSString *BKMCaminho(void) {
+    NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return [doc stringByAppendingPathComponent:@"BallKeyMapper.plist"];
 }
-- (instancetype)initWithCoder:(NSCoder *)c {
+
+@implementation BKMItem
+- (instancetype)init {
     if ((self = [super init])) {
-        _kind = [c decodeObjectForKey:@"kind"] ?: @"tap";
-        _x = [c decodeDoubleForKey:@"x"];
-        _y = [c decodeDoubleForKey:@"y"];
-        _ms = [c decodeIntegerForKey:@"ms"];
+        _macroCount = 3;
+        _macroInterval = 90;
+        _label = @"";
     }
     return self;
 }
-
-@end
-
-@implementation BKMKeyBinding
-
-- (void)encodeWithCoder:(NSCoder *)c {
-    [c encodeInteger:self.keyCode forKey:@"keyCode"];
-    [c encodeObject:self.label forKey:@"label"];
-    [c encodeInteger:self.action forKey:@"action"];
-    [c encodeDouble:self.x forKey:@"x"];
-    [c encodeDouble:self.y forKey:@"y"];
-    [c encodeInteger:self.holdMs forKey:@"holdMs"];
-    [c encodeObject:self.steps forKey:@"steps"];
-}
-- (instancetype)initWithCoder:(NSCoder *)c {
-    if ((self = [super init])) {
-        _keyCode = [c decodeIntegerForKey:@"keyCode"];
-        _label = [c decodeObjectForKey:@"label"] ?: @"";
-        _action = (BKMActionType)[c decodeIntegerForKey:@"action"];
-        _x = [c decodeDoubleForKey:@"x"];
-        _y = [c decodeDoubleForKey:@"y"];
-        _holdMs = [c decodeIntegerForKey:@"holdMs"] ?: 80;
-        _steps = [c decodeObjectForKey:@"steps"] ?: @[];
-    }
-    return self;
-}
-
-@end
-
-@interface BKMConfig ()
-@property (nonatomic, strong) NSString *path;
 @end
 
 @implementation BKMConfig
 
 + (instancetype)shared {
-    static BKMConfig *instance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ instance = [[self alloc] init]; });
-    return instance;
+    static BKMConfig *s; static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [BKMConfig new]; [s carregar]; });
+    return s;
 }
 
 - (instancetype)init {
     if ((self = [super init])) {
-        // RootHide 下不要硬编码越狱路径；写入 App 沙盒 Documents，稳定可写
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        _path = [docs stringByAppendingPathComponent:kBKMConfigFile];
-        _enabled = YES;
-        _showOverlay = YES;
-        _bindings = [NSMutableArray array];
-        [self load];
+        _items = [NSMutableArray array];
+        _mouseLook = YES;
+        _sensibilidade = 1.0;
+        _ligado = YES;
     }
     return self;
 }
 
-- (void)load {
-    NSData *data = [NSData dataWithContentsOfFile:self.path];
-    if (data) {
-        @try {
-            NSArray *saved = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-            if ([saved isKindOfClass:[NSArray class]]) {
-                self.bindings = [saved mutableCopy];
-                return;
-            }
-        } @catch (__unused NSException *e) { /* 配置损坏则回退默认 */ }
+- (void)carregar {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:BKMCaminho()];
+    if (!d) { [self restaurarPadrao]; return; }
+
+    _mouseLook = [d[@"mouseLook"] boolValue];
+    _sensibilidade = [d[@"sensibilidade"] doubleValue] ?: 1.0;
+    _ligado = [d[@"ligado"] boolValue];
+
+    [_items removeAllObjects];
+    NSInteger i = 1;
+    for (NSDictionary *r in d[@"items"]) {
+        BKMItem *it = [BKMItem new];
+        it.usage = (uint16_t)[r[@"usage"] unsignedIntValue];
+        it.mouseMask = (uint8_t)[r[@"mouseMask"] unsignedIntValue];
+        it.action = (BKMAction)[r[@"action"] integerValue];
+        it.stickDir = (BKMDir)[r[@"stickDir"] integerValue];
+        it.nx = [r[@"nx"] doubleValue];
+        it.ny = [r[@"ny"] doubleValue];
+        it.macroCount = [r[@"macroCount"] integerValue] ?: 3;
+        it.macroInterval = [r[@"macroInterval"] integerValue] ?: 90;
+        it.label = r[@"label"] ?: @"";
+        it.dedo = i++;
+        [_items addObject:it];
     }
-    [self resetToDefaults];
+    if (_items.count == 0) [self restaurarPadrao];
 }
 
-- (void)save {
-    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:self.bindings];
-    [data writeToFile:self.path atomically:YES];
+- (void)salvar {
+    NSMutableArray *arr = [NSMutableArray array];
+    for (BKMItem *it in _items) {
+        [arr addObject:@{
+            @"usage": @(it.usage), @"mouseMask": @(it.mouseMask),
+            @"action": @(it.action), @"stickDir": @(it.stickDir),
+            @"nx": @(it.nx), @"ny": @(it.ny),
+            @"macroCount": @(it.macroCount), @"macroInterval": @(it.macroInterval),
+            @"label": it.label ?: @""
+        }];
+    }
+    NSDictionary *d = @{ @"items": arr, @"mouseLook": @(_mouseLook),
+                         @"sensibilidade": @(_sensibilidade), @"ligado": @(_ligado) };
+    [d writeToFile:BKMCaminho() atomically:YES];
 }
 
-- (BKMKeyBinding *)bindingForKeyCode:(NSInteger)keyCode {
-    for (BKMKeyBinding *b in self.bindings) {
-        if (b.keyCode == keyCode) return b;
-    }
+- (BKMItem *)adicionarItem {
+    BKMItem *it = [BKMItem new];
+    it.label = @"novo";
+    it.action = BKMActionTap;
+    it.nx = 0.5; it.ny = 0.5;
+    it.dedo = _items.count + 1;
+    [_items addObject:it];
+    [self salvar];
+    return it;
+}
+
+- (void)removerItem:(BKMItem *)item {
+    if (!item) return;
+    [_items removeObject:item];
+    NSInteger i = 1;
+    for (BKMItem *it in _items) it.dedo = i++;
+    [self salvar];
+}
+
+- (BKMItem *)itemParaUsage:(uint16_t)usage {
+    if (!usage) return nil;
+    for (BKMItem *it in _items) if (it.usage == usage) return it;
     return nil;
 }
 
-- (void)addBinding:(BKMKeyBinding *)binding {
-    BKMKeyBinding *old = [self bindingForKeyCode:binding.keyCode];
-    if (old) [self.bindings removeObject:old];
-    [self.bindings addObject:binding];
-    [self save];
+- (BKMItem *)itemParaMouseMask:(uint8_t)mask {
+    if (!mask) return nil;
+    for (BKMItem *it in _items) if (it.mouseMask && (it.mouseMask & mask)) return it;
+    return nil;
 }
 
-- (void)removeBinding:(BKMKeyBinding *)binding {
-    [self.bindings removeObject:binding];
-    [self save];
-}
-
-- (void)resetToDefaults {
-    [self.bindings removeAllObjects];
-
-    // 球球大作战默认方案：WASD = 摇杆方向，J 吐球，K 长按，空格连招，鼠标左右键
-    // 坐标为示例值，务必用悬浮编辑器把点拖到你自己屏幕对应位置
-
-    // HID usage: W=26 A=4 S=22 D=7 J=13 K=14 Space=44
-    NSArray *joy = @[
-        @{@"code":@(26), @"label":@"W 摇杆上", @"dx":@0.0,   @"dy":@-0.10},
-        @{@"code":@(4),  @"label":@"A 摇杆左", @"dx":@-0.10, @"dy":@0.0},
-        @{@"code":@(22), @"label":@"S 摇杆下", @"dx":@0.0,   @"dy":@0.10},
-        @{@"code":@(7),  @"label":@"D 摇杆右", @"dx":@0.10,  @"dy":@0.0},
-    ];
-
-    for (NSDictionary *d in joy) {
-        BKMKeyBinding *b = [[BKMKeyBinding alloc] init];
-        b.keyCode = [d[@"code"] integerValue];
-        b.label = d[@"label"];
-        b.action = BKMActionTypeHold;   // 摇杆方向用按住语义
-        b.x = 0.18; b.y = 0.78;         // 摇杆中心（默认，需用悬浮编辑器校准）
-        b.x += [d[@"dx"] doubleValue];
-        b.y += [d[@"dy"] doubleValue];
-        b.holdMs = 0;
-        [self.bindings addObject:b];
+- (NSString *)nomeDoTipo:(BKMAction)a {
+    switch (a) {
+        case BKMActionTap:   return @"clique";
+        case BKMActionHold:  return @"segurar";
+        case BKMActionMacro: return @"macro";
+        case BKMActionStick: return @"direcional";
     }
-
-    // J：吐球（单击）；K：长按吐球；Space：三连吐球宏；鼠标左右键
-    BKMKeyBinding *j = [BKMKeyBinding new];
-    j.keyCode = 13; j.label = @"J 吐球(单击)"; j.action = BKMActionTypeTap;
-    j.x = 0.78; j.y = 0.74; j.holdMs = 90;
-    [self.bindings addObject:j];
-
-    BKMKeyBinding *k = [BKMKeyBinding new];
-    k.keyCode = 14; k.label = @"K 长按吐球"; k.action = BKMActionTypeHold;
-    k.x = 0.78; k.y = 0.74; k.holdMs = 100;
-    [self.bindings addObject:k];
-
-    BKMKeyBinding *space = [BKMKeyBinding new];
-    space.keyCode = 44; space.label = @"空格 连招(3连吐)"; space.action = BKMActionTypeMacro;
-    space.x = 0.78; space.y = 0.74;
-    NSMutableArray *steps = [NSMutableArray array];
-    for (int i = 0; i < 3; i++) {
-        BKMMacroStep *s = [BKMMacroStep new];
-        s.kind = @"tap"; s.x = space.x; s.y = space.y; s.ms = 70;
-        [steps addObject:s];
-        BKMMacroStep *w = [BKMMacroStep new];
-        w.kind = @"wait"; w.ms = 90;
-        [steps addObject:w];
-    }
-    space.steps = steps;
-    [self.bindings addObject:space];
-
-    BKMKeyBinding *ml = [BKMKeyBinding new];
-    ml.keyCode = kBKMMouseLeft; ml.label = @"鼠标左键 点击"; ml.action = BKMActionTypeTap;
-    ml.x = 0.78; ml.y = 0.74; ml.holdMs = 80;
-    [self.bindings addObject:ml];
-
-    BKMKeyBinding *mr = [BKMKeyBinding new];
-    mr.keyCode = kBKMMouseRight; mr.label = @"鼠标右键 按住"; mr.action = BKMActionTypeHold;
-    mr.x = 0.78; mr.y = 0.74; mr.holdMs = 100;
-    [self.bindings addObject:mr];
-
-    [self save];
+    return @"?";
 }
 
-- (NSString *)displayNameForKeyCode:(NSInteger)keyCode {
-    if (keyCode == kBKMMouseLeft) return @"鼠标左键";
-    if (keyCode == kBKMMouseRight) return @"鼠标右键";
-    NSDictionary *names = @{
-        @(4):@"A", @(5):@"B", @(6):@"C", @(7):@"D", @(8):@"E", @(9):@"F",
-        @(10):@"G", @(11):@"H", @(12):@"I", @(13):@"J", @(14):@"K", @(15):@"L",
-        @(16):@"M", @(17):@"N", @(18):@"O", @(19):@"P", @(20):@"Q", @(21):@"R",
-        @(22):@"S", @(23):@"T", @(24):@"U", @(25):@"V", @(26):@"W", @(27):@"X",
-        @(28):@"Y", @(29):@"Z", @(44):@"空格", @(40):@"回车", @(41):@"Esc",
-        @(79):@"→", @(80):@"←", @(81):@"↓", @(82):@"↑"
+- (void)restaurarPadrao {
+    [_items removeAllObjects];
+    _mouseLook = YES; _sensibilidade = 1.0; _ligado = YES;
+
+    struct { uint16_t u; BKMDir d; CGFloat x; CGFloat y; NSString *l; } stick[] = {
+        { 26, BKMDirUp,    0.13, 0.70, @"W cima" },
+        { 22, BKMDirDown,  0.13, 0.88, @"S baixo" },
+        {  4, BKMDirLeft,  0.06, 0.79, @"A esq" },
+        {  7, BKMDirRight, 0.20, 0.79, @"D dir" },
     };
-    return names[@(keyCode)] ?: [NSString stringWithFormat:@"键 %ld", (long)keyCode];
-}
+    for (int i = 0; i < 4; i++) {
+        BKMItem *it = [BKMItem new];
+        it.usage = stick[i].u; it.action = BKMActionStick;
+        it.stickDir = stick[i].d; it.nx = stick[i].x; it.ny = stick[i].y;
+        it.label = stick[i].l; it.dedo = i + 1;
+        [_items addObject:it];
+    }
 
+    struct { uint16_t u; uint8_t m; BKMAction a; CGFloat x; CGFloat y; NSString *l; } resto[] = {
+        { 44, 0, BKMActionTap,  0.82, 0.80, @"espaco pular" },
+        {  0, 1, BKMActionTap,  0.90, 0.62, @"clique esq atirar" },
+        {  0, 2, BKMActionHold, 0.86, 0.42, @"clique dir mirar" },
+        { 21, 0, BKMActionTap,  0.72, 0.86, @"R recarregar" },
+        {  6, 0, BKMActionHold, 0.75, 0.72, @"C agachar" },
+        { 30, 0, BKMActionTap,  0.62, 0.90, @"1 arma 1" },
+        { 31, 0, BKMActionTap,  0.68, 0.90, @"2 arma 2" },
+        { 32, 0, BKMActionTap,  0.74, 0.90, @"3 arma 3" },
+    };
+    NSInteger i = 5;
+    for (int k = 0; k < 8; k++) {
+        BKMItem *it = [BKMItem new];
+        it.usage = resto[k].u; it.mouseMask = resto[k].m; it.action = resto[k].a;
+        it.nx = resto[k].x; it.ny = resto[k].y; it.label = resto[k].l;
+        it.dedo = i++;
+        [_items addObject:it];
+    }
+    [self salvar];
+}
 @end
