@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -52,17 +52,38 @@ jobs:
       - name: "Instalar SDK do iOS"
         run: |
           set -e
-          NOME=$(curl -fsSL "https://api.github.com/repos/theos/sdks/contents/" \
-            | grep -oE 'iPhoneOS16\.[0-9]+\.sdk\.tar\.xz' | sort -u | tail -n1)
-          if [ -z "$NOME" ]; then
-            NOME=$(curl -fsSL "https://api.github.com/repos/theos/sdks/contents/" \
-              | grep -oE 'iPhoneOS[0-9.]+\.sdk\.tar\.xz' | sort -u | tail -n1)
+          mkdir -p "$HOME/theos/sdks"
+          cd "$HOME/theos/sdks"
+
+          BAIXADO=""
+          for NOME in iPhoneOS16.5.sdk.tar.xz iPhoneOS16.4.sdk.tar.xz \
+                      iPhoneOS16.0.sdk.tar.xz iPhoneOS15.6.sdk.tar.xz \
+                      iPhoneOS15.5.sdk.tar.xz iPhoneOS14.5.sdk.tar.xz; do
+            echo "tentando $NOME"
+            if curl -fsSL -o "/tmp/$NOME" \
+              "https://raw.githubusercontent.com/theos/sdks/master/$NOME"; then
+              BAIXADO="$NOME"
+              break
+            fi
+          done
+
+          if [ -z "$BAIXADO" ]; then
+            echo "download direto falhou; clonando repositorio de SDKs"
+            git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+            NOME=$(ls /tmp/sdks | grep -E '^iPhoneOS16\.[0-9]+\.sdk\.tar\.xz$' | sort -V | tail -n1)
+            if [ -z "$NOME" ]; then
+              NOME=$(ls /tmp/sdks | grep -E '^iPhoneOS[0-9.]+\.sdk\.tar\.xz$' | sort -V | tail -n1)
+            fi
+            test -n "$NOME"
+            cp "/tmp/sdks/$NOME" "/tmp/$NOME"
+            BAIXADO="$NOME"
           fi
-          echo "SDK escolhido: $NOME"
-          test -n "$NOME"
-          curl -fL -o "/tmp/$NOME" "https://raw.githubusercontent.com/theos/sdks/master/$NOME"
-          tar -xf "/tmp/$NOME" -C "$HOME/theos/sdks"
+
+          test -n "$BAIXADO"
+          echo "SDK escolhido: $BAIXADO"
+          tar -xf "/tmp/$BAIXADO" -C "$HOME/theos/sdks"
           ls "$HOME/theos/sdks"
+          ls -d "$HOME"/theos/sdks/*.sdk
 
       - name: "Compilar"
         run: |
