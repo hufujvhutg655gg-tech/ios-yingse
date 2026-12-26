@@ -18,7 +18,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git git-lfs make clang libssl-dev libplist-dev \
             libxml2-dev libncurses-dev pkg-config xz-utils curl perl \
-            dpkg-dev file ca-certificates
+            dpkg-dev file ca-certificates python3
           git lfs install --skip-repo || true
 
       - name: "Diagnostico do toolchain"
@@ -51,57 +51,86 @@ jobs:
           "$HOME/theos/bin/ldid" -v || true
 
       - name: "Instalar SDK do iOS"
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -ex
           mkdir -p "$HOME/theos/sdks"
-
           BAIXADO=""
+
+          echo "############ ESTRATEGIA A: URLs diretas"
           for NOME in iPhoneOS16.5.sdk.tar.xz iPhoneOS16.4.sdk.tar.xz \
                       iPhoneOS16.0.sdk.tar.xz iPhoneOS15.6.sdk.tar.xz \
                       iPhoneOS15.5.sdk.tar.xz iPhoneOS14.5.sdk.tar.xz; do
             echo "=== tentando $NOME"
             rm -f "/tmp/$NOME"
-            if curl -fsSL --retry 3 --retry-delay 2 -o "/tmp/$NOME" \
+            if curl -fsSL --retry 2 -o "/tmp/$NOME" \
               "https://raw.githubusercontent.com/theos/sdks/master/$NOME"; then
-              echo "bytes baixados: $(stat -c%s "/tmp/$NOME")"
               if xz -t "/tmp/$NOME" 2>/dev/null; then
-                echo "arquivo valido: $NOME"
-                BAIXADO="$NOME"
-                break
+                echo "OK: $NOME"; BAIXADO="$NOME"; break
               else
-                echo "arquivo INVALIDO (lfs/parcial), descartando: $NOME"
-                head -c 200 "/tmp/$NOME" || true
-                echo
-                rm -f "/tmp/$NOME"
+                echo "INVALIDO: $NOME"; rm -f "/tmp/$NOME"
               fi
             fi
           done
 
           if [ -z "$BAIXADO" ]; then
-            echo "=== download direto falhou; clonando repositorio de SDKs"
+            echo "############ ESTRATEGIA B: clone + find recursivo"
             rm -rf /tmp/sdks
-            GIT_LFS_SKIP_SMUDGE=0 git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-            cd /tmp/sdks
+            git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks || true
+            cd /tmp/sdks 2>/dev/null || true
             git lfs pull || true
-            NOME=$(ls -1 | grep -E '^iPhoneOS16\.[0-9]+\.sdk\.tar\.xz$' | sort -V | tail -n1)
-            if [ -z "$NOME" ]; then
-              NOME=$(ls -1 | grep -E '^iPhoneOS[0-9.]+\.sdk\.tar\.xz$' | sort -V | tail -n1)
+            echo "--- conteudo do repositorio:"
+            ls -R . | head -n 120
+            echo "--- arquivos .sdk encontrados:"
+            find . -name '*.sdk.tar.xz' -o -name '*.sdk' | head -n 40
+
+            CAND=$(find . -name 'iPhoneOS16*.sdk.tar.xz' | sort -V | tail -n1)
+            [ -n "$CAND" ] || CAND=$(find . -name 'iPhoneOS*.sdk.tar.xz' | sort -V | tail -n1)
+            if [ -n "$CAND" ]; then
+              echo "candidato: $CAND ($(stat -c%s "$CAND") bytes)"
+              cp "$CAND" /tmp/cand.tar.xz
+              if xz -t /tmp/cand.tar.xz 2>/dev/null; then
+                BAIXADO="cand.tar.xz"; echo "OK via clone"
+              else
+                echo "candidato invalido"; head -c 200 /tmp/cand.tar.xz || true
+              fi
             fi
-            test -n "$NOME"
-            echo "SDK do clone: $NOME ($(stat -c%s "$NOME") bytes)"
-            xz -t "$NOME"
-            cp "$NOME" "/tmp/$NOME"
-            BAIXADO="$NOME"
-            cd "$HOME/theos/sdks"
           fi
 
-          test -n "$BAIXADO"
-          echo "=== extraindo $BAIXADO"
-          tar -xvf "/tmp/$BAIXADO" -C "$HOME/theos/sdks"
-          ls -la "$HOME/theos/sdks"
+          if [ -z "$BAIXADO" ]; then
+            echo "############ ESTRATEGIA C: API autenticada"
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/theos/sdks/git/trees/master?recursive=1" \
+              -o /tmp/tree.json || true
+            head -c 400 /tmp/tree.json || true; echo
+            CAMINHO=$(grep -oE '"path"[[:space:]]*:[[:space:]]*"[^"]*iPhoneOS[^"]*\.sdk\.tar\.xz"' /tmp/tree.json \
+              | sed -E 's/.*"path"[[:space:]]*:[[:space:]]*"([^"]*)"/\1/' | sort -V | tail -n1)
+            echo "path pela API: $CAMINHO"
+            if [ -n "$CAMINHO" ]; then
+              if curl -fL -o /tmp/api.tar.xz "https://raw.githubusercontent.com/theos/sdks/master/$CAMINHO" \
+                 && xz -t /tmp/api.tar.xz 2>/dev/null; then
+                BAIXADO="api.tar.xz"; echo "OK via API"
+              fi
+            fi
+          fi
 
-          SDKDIR=$(find "$HOME/theos/sdks" -maxdepth 2 -type d -name "*.sdk" | head -n1)
-          echo "SDK instalado em: $SDKDIR"
+          if [ -z "$BAIXADO" ]; then
+            echo "############ ESTRATEGIA D: instalador oficial do Theos"
+            bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)" || true
+          fi
+
+          SDKDIR=$(find "$HOME/theos/sdks" /root/theos/sdks "$HOME/theos" -maxdepth 3 -type d -name '*.sdk' 2>/dev/null | head -n1)
+          echo "SDK ja presente: $SDKDIR"
+
+          if [ -n "$BAIXADO" ]; then
+            echo "############ EXTRAINDO $BAIXADO"
+            tar -xvf "/tmp/$BAIXADO" -C "$HOME/theos/sdks"
+            SDKDIR=$(find "$HOME/theos/sdks" -maxdepth 2 -type d -name '*.sdk' | head -n1)
+          fi
+
+          echo "SDK final: $SDKDIR"
           test -n "$SDKDIR"
           ls "$SDKDIR" | head -n 20
 
