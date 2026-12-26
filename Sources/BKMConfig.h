@@ -1,50 +1,48 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
-NS_ASSUME_NONNULL_BEGIN
-
-typedef NS_ENUM(NSInteger, BKMActionType) {
-    BKMActionTypeTap   = 0, // 单击：按下后固定时长抬起
-    BKMActionTypeHold  = 1, // 长按：按下保持，松开才抬起（鼠标按住不动）
-    BKMActionTypeMacro = 2, // 连招：一串带延时的步骤
+typedef NS_ENUM(NSInteger, BKMAction) {
+    BKMActionTap   = 0,
+    BKMActionHold  = 1,
+    BKMActionMacro = 2,
+    BKMActionStick = 3,
 };
 
-@class BKMKeyBinding, BKMMacroStep;
+typedef NS_ENUM(NSInteger, BKMDir) {
+    BKMDirNone  = 0,
+    BKMDirUp    = 1,
+    BKMDirDown  = 2,
+    BKMDirLeft  = 3,
+    BKMDirRight = 4,
+};
 
-@interface BKMKeyBinding : NSObject <NSCoding>
-@property (nonatomic, assign) NSInteger keyCode;      // HID usage；鼠标见 kBKMMouseLeft/Right
+@interface BKMItem : NSObject
+@property (nonatomic, assign) uint16_t usage;     // HID usage de teclado, 0 = nenhum
+@property (nonatomic, assign) uint8_t  mouseMask; // 1 = esquerdo, 2 = direito, 0 = nenhum
+@property (nonatomic, assign) BKMAction action;
+@property (nonatomic, assign) BKMDir stickDir;
+@property (nonatomic, assign) CGFloat nx;
+@property (nonatomic, assign) CGFloat ny;
+@property (nonatomic, assign) NSInteger macroCount;
+@property (nonatomic, assign) NSInteger macroInterval; // ms
 @property (nonatomic, copy)   NSString *label;
-@property (nonatomic, assign) BKMActionType action;
-@property (nonatomic, assign) CGFloat x;              // 归一化 0~1
-@property (nonatomic, assign) CGFloat y;
-@property (nonatomic, assign) NSInteger holdMs;       // tap 的点按时长 / hold 的最小按下时长
-@property (nonatomic, strong) NSArray<BKMMacroStep *> *steps;
-@end
-
-@interface BKMMacroStep : NSObject <NSCoding>
-@property (nonatomic, copy) NSString *kind;  // tap | hold | wait
-@property (nonatomic, assign) CGFloat x;
-@property (nonatomic, assign) CGFloat y;
-@property (nonatomic, assign) NSInteger ms;  // hold/wait 的时长
+@property (nonatomic, assign) BOOL ativo;              // estado de hold
+@property (nonatomic, assign) NSInteger dedo;          // índice de dedo fixo
 @end
 
 @interface BKMConfig : NSObject
+@property (nonatomic, strong) NSMutableArray<BKMItem *> *items;
+@property (nonatomic, assign) BOOL mouseLook;
+@property (nonatomic, assign) CGFloat sensibilidade;
+@property (nonatomic, assign) BOOL ligado;
+
 + (instancetype)shared;
-
-@property (nonatomic, assign) BOOL enabled;
-@property (nonatomic, assign) BOOL showOverlay;
-@property (nonatomic, strong) NSMutableArray<BKMKeyBinding *> *bindings;
-
-- (void)load;
-- (void)save;
-- (void)resetToDefaults;
-- (nullable BKMKeyBinding *)bindingForKeyCode:(NSInteger)keyCode;
-- (void)addBinding:(BKMKeyBinding *)binding;
-- (void)removeBinding:(BKMKeyBinding *)binding;
-- (NSString *)displayNameForKeyCode:(NSInteger)keyCode;
+- (void)carregar;
+- (void)salvar;
+- (void)restaurarPadrao;
+- (BKMItem *)itemParaUsage:(uint16_t)usage;
+- (BKMItem *)itemParaMouseMask:(uint8_t)mask;
+- (BKMItem *)adicionarItem;
+- (void)removerItem:(BKMItem *)item;
+- (NSString *)nomeDoTipo:(BKMAction)a;
 @end
-
-// 鼠标虚拟键码（不与 HID keyboard usage 冲突）
-FOUNDATION_EXPORT NSInteger const kBKMMouseLeft;
-FOUNDATION_EXPORT NSInteger const kBKMMouseRight;
-
-NS_ASSUME_NONNULL_END
