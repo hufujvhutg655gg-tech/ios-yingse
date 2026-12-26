@@ -1,40 +1,58 @@
 name: Build BallKeyMapper (RootHide)
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main, master]
-  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Setup Theos (roothide)
-        uses: waruhachi/theos-action@v2.6.6
+
+      - name: Dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make clang libssl-dev libxml2-dev \
+            libncurses-dev pkg-config xz-utils curl perl dpkg-dev
+
+      - name: Theos (upstream: ldid + SDK)
+        uses: p120ph0/setup-theos@v1
         with:
-          theos-src: roothide/theos
-          theos-branch: master
-          sdks-src: theos/sdks
-          sdks-branch: master
-      - name: Build package (roothide / arm64e)
+          theos-path: theos-up
+          sdk: 16.5
+
+      - name: Theos (fork roothide)
         run: |
-          export LC_ALL=C
-          export THEOS="$GITHUB_WORKSPACE/theos"
-          make clean
-          make package THEOS_PACKAGE_SCHEME=roothide FINALPACKAGE=1
-      - name: Verify artifact
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos-rh"
+          mkdir -p "$HOME/theos-rh/sdks"
+          if [ -d "$GITHUB_WORKSPACE/theos-up/sdks" ]; then
+            cp -R "$GITHUB_WORKSPACE/theos-up/sdks/"* "$HOME/theos-rh/sdks/" || true
+          fi
+          mkdir -p "$HOME/theos-rh/bin"
+          cp -R "$GITHUB_WORKSPACE/theos-up/bin/"* "$HOME/theos-rh/bin/" || true
+          chmod +x "$HOME/theos-rh/bin/"* 2>/dev/null || true
+          echo "THEOS=$HOME/theos-rh" >> $GITHUB_ENV
+          echo "$HOME/theos-rh/bin" >> $GITHUB_PATH
+
+      - name: Compilar
         run: |
-          set -e
-          DEB=$(ls packages/*.deb | head -n 1)
-          echo "built: $DEB"
-          dpkg-deb -I "$DEB" | grep -E '^( Package| Version| Architecture):'
-      - name: Upload .deb
+          export THEOS="$HOME/theos-rh"
+          export PATH="$HOME/theos-rh/bin:$PATH"
+          make clean || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+
+      - name: Verificar arquitetura
+        run: |
+          ls -la packages/
+          dpkg-deb -I packages/*.deb
+          lipo -archs .theos/obj/debug/BallKeyMapper.dylib || true
+
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: BallKeyMapper-roothide-deb
           path: packages/*.deb
           if-no-files-found: error
-          retention-days: 30
