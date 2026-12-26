@@ -1,210 +1,74 @@
 #import "BKMTouchInjector.h"
-#import <UIKit/UIKit.h>
+#import <IOKit/hid/IOHIDEvent.h>
 #import <mach/mach_time.h>
-#import <dlfcn.h>
 
-// iOS SDK 不公开这些 IOHIDEvent C API，手动声明
-typedef double IOHIDFloat;
-typedef uint32_t IOHIDDigitizerEventMask;
-typedef uint32_t IOHIDEventField;
-typedef struct IOHIDEvent * IOHIDEventRef;
-typedef struct IOHIDEventSystemClient * IOHIDEventSystemClientRef;
+BOOL gUseSystemDispatch = NO;
 
-static IOHIDEventRef (*BKMIOHIDEventCreateDigitizerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, IOHIDDigitizerEventMask, uint32_t, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, bool, bool, uint32_t);
-static IOHIDEventRef (*BKMIOHIDEventCreateDigitizerFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, IOHIDDigitizerEventMask, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, bool, bool, uint32_t);
-static void (*BKMIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef);
-static void (*BKMIOHIDEventSetIntegerValue)(IOHIDEventRef, IOHIDEventField, int);
-static void (*BKMIOHIDEventSetFloatValue)(IOHIDEventRef, IOHIDEventField, IOHIDFloat);
-static void (*BKMIOHIDEventSetSenderID)(IOHIDEventRef, uint64_t);
-static IOHIDEventSystemClientRef (*BKMIOHIDEventSystemClientCreate)(CFAllocatorRef);
-static void (*BKMIOHIDEventSystemClientDispatchEvent)(IOHIDEventSystemClientRef, IOHIDEventRef);
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+extern void IOHIDEventSystemClientDispatchEvent(IOHIDEventSystemClientRef client, IOHIDEventRef event);
 
-// digitizer 枚举 / 字段
-static const uint32_t kBKMTransducerHand   = 3;
-static const uint32_t kBKMEventMaskTouch   = 0x00000002;
-static const uint32_t kBKMEventMaskRange   = 0x00000001;
-static const uint32_t kBKMEventMaskPosition= 0x00000004;
-// kIOHIDEventFieldDigitizerX = kIOHIDEventTypeDigitizer(11)<<16 = 720896，后续字段顺序递增
-static const IOHIDEventField kBKMFieldX = 720896 + 0;
-static const IOHIDEventField kBKMFieldY = 720896 + 1;
-static const IOHIDEventField kBKMFieldIsDisplayIntegrated = 720896 + 25;
-static const IOHIDEventField kBKMFieldMajorRadius = 720896 + 20;
-static const IOHIDEventField kBKMFieldMinorRadius = 720896 + 21;
-static const uint64_t kBKMSenderID = 0x0000000100000194;
+static IOHIDEventSystemClientRef gClient = NULL;
 
-// BackBoardServices：给事件绑定目标 window 的 contextID，UIKit 才能把事件投递到游戏视图
-typedef void (*BKSHIDEventSetDigitizerInfoFn)(IOHIDEventRef, uint32_t, uint8_t, uint8_t, CFStringRef, CFTimeInterval, float);
-static BKSHIDEventSetDigitizerInfoFn gSetDigitizerInfo = NULL;
-
-// 默认只走 App 内 enqueue 路径。若某些 Unity 游戏读原始 IOHIDEvent 导致点击无效，
-// 把它改成 YES 重新编译，开启系统级分发（可能与 enqueue 叠加成双击，需实测）。
-static BOOL gUseSystemDispatch = NO;
-
-@interface UIApplication (BKMPrivate)
+@interface UIApplication (BKMPreencher)
 - (void)_enqueueHIDEvent:(IOHIDEventRef)event;
-@end
-
-@interface BKMTouchInjector ()
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *activeSlots;
-@property (nonatomic, assign) IOHIDEventSystemClientRef client;
 @end
 
 @implementation BKMTouchInjector
 
-+ (instancetype)shared {
-    static BKMTouchInjector *instance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ instance = [[self alloc] init]; });
-    return instance;
-}
-
-- (instancetype)init {
-    if ((self = [super init])) {
-        _activeSlots = [NSMutableSet set];
-        [self loadSymbols];
-    }
-    return self;
-}
-
-- (void)loadSymbols {
-    void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
-    if (io) {
-        BKMIOHIDEventCreateDigitizerEvent = (void *)dlsym(io, "IOHIDEventCreateDigitizerEvent");
-        BKMIOHIDEventCreateDigitizerFingerEvent = (void *)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
-        BKMIOHIDEventAppendEvent = (void *)dlsym(io, "IOHIDEventAppendEvent");
-        BKMIOHIDEventSetIntegerValue = (void *)dlsym(io, "IOHIDEventSetIntegerValue");
-        BKMIOHIDEventSetFloatValue = (void *)dlsym(io, "IOHIDEventSetFloatValue");
-        BKMIOHIDEventSetSenderID = (void *)dlsym(io, "IOHIDEventSetSenderID");
-        BKMIOHIDEventSystemClientCreate = (void *)dlsym(io, "IOHIDEventSystemClientCreate");
-        BKMIOHIDEventSystemClientDispatchEvent = (void *)dlsym(io, "IOHIDEventSystemClientDispatchEvent");
-        if (BKMIOHIDEventSystemClientCreate) {
-            _client = BKMIOHIDEventSystemClientCreate(kCFAllocatorDefault);
++ (UIWindow *)janela {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (w.isKeyWindow) return w;
         }
-    }
-    void *bbs = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
-    if (bbs) {
-        gSetDigitizerInfo = (BKSHIDEventSetDigitizerInfoFn)dlsym(bbs, "BKSHIDEventSetDigitizerInfo");
-    }
-}
-
-- (NSInteger)activeTouchCount {
-    return self.activeSlots.count;
-}
-
-- (UIWindow *)keyWindow {
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w.isKeyWindow) return w;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (w.windowLevel == UIWindowLevelNormal) return w;
+        }
     }
     return [UIApplication sharedApplication].keyWindow;
 }
 
-- (uint32_t)contextIDOfKeyWindow {
-    UIWindow *window = [self keyWindow];
-    if (!window) return 0;
-    // _contextId 是私有属性，用 KVC 读取，避免直接访问 ivar 造成签名问题
-    id ctx = [window valueForKey:@"_contextId"];
-    return [ctx respondsToSelector:@selector(unsignedIntValue)] ? [ctx unsignedIntValue] : 0;
-}
-
-- (void)postDigitizerEvent:(IOHIDEventRef)event {
-    if (!event) return;
-    UIApplication *app = [UIApplication sharedApplication];
-    uint32_t ctx = [self contextIDOfKeyWindow];
-    if (gSetDigitizerInfo && ctx != 0) {
-        gSetDigitizerInfo(event, ctx, 0, 0, NULL, 0, 0);
-    }
-
-    // 主路径：直接 enqueue 到 App 的事件队列（RootHide 注入目标进程内可用）
-    if ([app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
-        [app _enqueueHIDEvent:event];
++ (void)injetar:(BKMPhase)phase dedo:(NSInteger)dedo nx:(CGFloat)nx ny:(CGFloat)ny {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self injetar:phase dedo:dedo nx:nx ny:ny]; });
         return;
     }
-    // 兜底路径：enqueue 选择器不可用时才投到系统 HID
-    if (gUseSystemDispatch && BKMIOHIDEventSystemClientDispatchEvent && _client) {
-        BKMIOHIDEventSystemClientDispatchEvent(_client, event);
-    }
-}
+    UIWindow *win = [self janela];
+    if (!win) return;
 
-- (void)emitPhase:(NSString *)phase point:(CGPoint)normalizedPoint slot:(NSInteger)slot {
-    if (!BKMIOHIDEventCreateDigitizerEvent || !BKMIOHIDEventCreateDigitizerFingerEvent) return;
+    CGSize tam = win.bounds.size;
+    CGFloat x = MAX(0, MIN(tam.width,  nx * tam.width));
+    CGFloat y = MAX(0, MIN(tam.height, ny * tam.height));
 
-    uint64_t now = mach_absolute_time();
-    UIWindow *window = [self keyWindow];
-    CGSize size = window ? window.bounds.size : [UIScreen mainScreen].bounds.size;
-    CGFloat px = normalizedPoint.x * size.width;
-    CGFloat py = normalizedPoint.y * size.height;
+    BOOL down = (phase == BKMPhaseDown);
 
-    IOHIDDigitizerEventMask eventMask;
-    bool isTouch;
-    bool isRange;
+    IOHIDEventRef ev = IOHIDEventCreateDigitizerEvent(
+        kCFAllocatorDefault, mach_absolute_time(), kIOHIDDigitizerTransducerTypeHand,
+        0, (uint32_t)dedo, kIOHIDEventOptionNone, down ? 1 : 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    if (!ev) return;
 
-    if ([phase isEqualToString:@"down"]) {
-        eventMask = kBKMEventMaskTouch | kBKMEventMaskRange;
-        isTouch = true;  isRange = true;
-        [self.activeSlots addObject:@(slot)];
-    } else if ([phase isEqualToString:@"up"]) {
-        eventMask = kBKMEventMaskTouch | kBKMEventMaskRange;
-        isTouch = false; isRange = false;
-        [self.activeSlots removeObject:@(slot)];
-    } else { // move
-        eventMask = kBKMEventMaskPosition;
-        isTouch = true;  isRange = true;
-    }
+    IOHIDEventSetIntegerValue(ev, kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+    IOHIDEventSetIntegerValue(ev, kIOHIDEventFieldDigitizerIndex, (int64_t)dedo);
+    IOHIDEventSetIntegerValue(ev, kIOHIDEventFieldDigitizerIdentity, (int64_t)dedo);
+    IOHIDEventSetFloatValue(ev, kIOHIDEventFieldDigitizerX, (double)x);
+    IOHIDEventSetFloatValue(ev, kIOHIDEventFieldDigitizerY, (double)y);
+    IOHIDEventSetFloatValue(ev, kIOHIDEventFieldDigitizerMajorRadius, 5.0);
+    IOHIDEventSetFloatValue(ev, kIOHIDEventFieldDigitizerMinorRadius, 5.0);
+    IOHIDEventSetFloatValue(ev, kIOHIDEventFieldDigitizerPressure, 1.0);
+    IOHIDEventSetIntegerValue(ev, kIOHIDEventFieldDigitizerRange, 1);
 
-    IOHIDEventRef parent = BKMIOHIDEventCreateDigitizerEvent(
-        kCFAllocatorDefault, now, kBKMTransducerHand,
-        0, 0, kBKMEventMaskTouch, 0,
-        0, 0, 0, 0, 0,
-        true, true, 0);
-    if (!parent) return;
-    if (BKMIOHIDEventSetIntegerValue) {
-        BKMIOHIDEventSetIntegerValue(parent, kBKMFieldIsDisplayIntegrated, 1);
-    }
-    if (BKMIOHIDEventSetSenderID) {
-        BKMIOHIDEventSetSenderID(parent, kBKMSenderID);
-    }
-
-    uint32_t fingerIndex = (uint32_t)MAX(1, MIN(slot, 5));
-    IOHIDEventRef finger = BKMIOHIDEventCreateDigitizerFingerEvent(
-        kCFAllocatorDefault, now,
-        fingerIndex, fingerIndex, eventMask,
-        px, py, 0, 0, 0,
-        isRange, isTouch, 0);
-    if (finger) {
-        if (BKMIOHIDEventSetFloatValue) {
-            BKMIOHIDEventSetFloatValue(finger, kBKMFieldMajorRadius, 0.04f);
-            BKMIOHIDEventSetFloatValue(finger, kBKMFieldMinorRadius, 0.04f);
-            BKMIOHIDEventSetFloatValue(finger, kBKMFieldX, px);
-            BKMIOHIDEventSetFloatValue(finger, kBKMFieldY, py);
+    if (gUseSystemDispatch) {
+        if (!gClient) {
+            extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
+            gClient = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
         }
-        // 兼容部分 iOS 版本事件里 X/Y 走 integer 字段
-        if (BKMIOHIDEventSetIntegerValue) {
-            BKMIOHIDEventSetIntegerValue(finger, kBKMFieldX, (int)px);
-            BKMIOHIDEventSetIntegerValue(finger, kBKMFieldY, (int)py);
-        }
-        if (BKMIOHIDEventAppendEvent) BKMIOHIDEventAppendEvent(parent, finger);
-        CFRelease(finger);
+        if (gClient) IOHIDEventSystemClientDispatchEvent(gClient, ev);
+        else [[UIApplication sharedApplication] _enqueueHIDEvent:ev];
+    } else {
+        [[UIApplication sharedApplication] _enqueueHIDEvent:ev];
     }
 
-    [self postDigitizerEvent:parent];
-    CFRelease(parent);
+    CFRelease(ev);
 }
-
-- (void)touchDown:(CGPoint)normalizedPoint slot:(NSInteger)slot {
-    [self emitPhase:@"down" point:normalizedPoint slot:slot];
-}
-- (void)touchMove:(CGPoint)normalizedPoint slot:(NSInteger)slot {
-    [self emitPhase:@"move" point:normalizedPoint slot:slot];
-}
-- (void)touchUp:(CGPoint)normalizedPoint slot:(NSInteger)slot {
-    [self emitPhase:@"up" point:normalizedPoint slot:slot];
-}
-
-- (void)cancelAll {
-    for (NSNumber *slot in [self.activeSlots copy]) {
-        [self emitPhase:@"up" point:CGPointMake(0, 0) slot:slot.integerValue];
-    }
-    [self.activeSlots removeAllObjects];
-}
-
 @end
