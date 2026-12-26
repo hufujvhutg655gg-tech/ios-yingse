@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -16,42 +16,59 @@ jobs:
       - name: "Dependencias do sistema"
         run: |
           sudo apt-get update
-          sudo apt-get install -y git make clang libssl-dev libxml2-dev \
-            libncurses-dev pkg-config xz-utils curl perl dpkg-dev file
+          sudo apt-get install -y git make clang libssl-dev libplist-dev \
+            libxml2-dev libncurses-dev pkg-config xz-utils curl perl \
+            dpkg-dev file ca-certificates
 
-      - name: "Theos upstream (ldid + SDK)"
-        uses: p120ph0/setup-theos@v1
-        with:
-          theos-path: theos-up
-          sdk: 16.5
+      - name: "Diagnostico do toolchain"
+        run: |
+          clang --version
+          make --version
+          uname -a
 
-      - name: "Theos fork roothide"
+      - name: "Clonar Theos roothide"
         run: |
           set -e
-          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos-rh"
-          mkdir -p "$HOME/theos-rh/sdks"
-          if [ -d "$GITHUB_WORKSPACE/theos-up/sdks" ]; then
-            cp -R "$GITHUB_WORKSPACE/theos-up/sdks/"* "$HOME/theos-rh/sdks/" || true
-          fi
-          mkdir -p "$HOME/theos-rh/bin"
-          if [ -d "$GITHUB_WORKSPACE/theos-up/bin" ]; then
-            cp -R "$GITHUB_WORKSPACE/theos-up/bin/"* "$HOME/theos-rh/bin/" || true
-          fi
-          chmod +x "$HOME/theos-rh/bin/"* 2>/dev/null || true
-          echo "THEOS=$HOME/theos-rh" >> $GITHUB_ENV
-          echo "$HOME/theos-rh/bin" >> $GITHUB_PATH
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/bin" "$HOME/theos/sdks"
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
 
-      - name: "Checar SDK e ldid"
+      - name: "Instalar ldid"
         run: |
-          ls "$HOME/theos-rh/sdks"
-          command -v ldid || true
-          ldid -v || true
+          set -e
+          if curl -fsSL -o /tmp/ldid \
+            "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64"; then
+            echo "ldid: binario oficial baixado"
+          else
+            echo "ldid: fallback para compilacao do fonte"
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
+            make -C /tmp/ldid-src -j"$(nproc)"
+            cp /tmp/ldid-src/ldid /tmp/ldid
+          fi
+          install -m 755 /tmp/ldid "$HOME/theos/bin/ldid"
+          "$HOME/theos/bin/ldid" -v || true
+
+      - name: "Instalar SDK do iOS"
+        run: |
+          set -e
+          NOME=$(curl -fsSL "https://api.github.com/repos/theos/sdks/contents/" \
+            | grep -oE 'iPhoneOS16\.[0-9]+\.sdk\.tar\.xz' | sort -u | tail -n1)
+          if [ -z "$NOME" ]; then
+            NOME=$(curl -fsSL "https://api.github.com/repos/theos/sdks/contents/" \
+              | grep -oE 'iPhoneOS[0-9.]+\.sdk\.tar\.xz' | sort -u | tail -n1)
+          fi
+          echo "SDK escolhido: $NOME"
+          test -n "$NOME"
+          curl -fL -o "/tmp/$NOME" "https://raw.githubusercontent.com/theos/sdks/master/$NOME"
+          tar -xf "/tmp/$NOME" -C "$HOME/theos/sdks"
+          ls "$HOME/theos/sdks"
 
       - name: "Compilar"
         run: |
           set -e
-          export THEOS="$HOME/theos-rh"
-          export PATH="$HOME/theos-rh/bin:$PATH"
+          export THEOS="$HOME/theos"
+          export PATH="$HOME/theos/bin:$PATH"
           make clean || true
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
 
